@@ -54,7 +54,8 @@ proc openlog*(ident: string = defaultIdent, facility: int = defaultFacility) =
 #
 # ------------------------------------------------------------------------------
 proc syslog*(pri: cint, msg: string) =
-  c_syslog(pri, msg)
+  # The message is data, not a printf format string.
+  c_syslog(pri, "%s", msg.cstring)
 
 # ------------------------------------------------------------------------------
 #

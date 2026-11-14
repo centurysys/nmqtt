@@ -31,11 +31,14 @@ import ./nmqttngpkgs/reconnect_policy
 import ./nmqttngpkgs/syslog
 import ./nmqttngpkgs/work_queue
 
-export WorkCallback, PktType
+export WorkCallback, PktType, PublishMetadata
 
 const
   DefaultConnAckTimeoutMs = 10000
+  DefaultMaxPacketSize = 1024 * 1024
+  MqttMaxRemainingLength = 268435455
   PingResponseGraceMs = 250
+  WorkMaintenanceIntervalMs = 1000
 
 type
   MqttCtx* = ref object
@@ -60,6 +63,7 @@ type
     lifecycleGeneration: int
     pingOutstanding: bool
     connAckTimeoutMs: int
+    maxPacketSize: int
     reconnectPolicy: ReconnectPolicy
     sessionOperational: bool
     reconnectDelayStartedAt: MonoTime
@@ -67,6 +71,8 @@ type
     pubCallbacks: Table[string, PubCallback]
     pendingPubAcks: seq[MsgId]
     workCallback: Option[WorkCallback]
+    subAckCallback: Option[SubAckCallback]
+    expiryCallback: Option[PublishExpiryCallback]
     stateCallback: Option[StateCallback]
     pState: PublishState
     pConnected: bool
@@ -124,6 +130,12 @@ type
     psReady
   StateCallback* = object
     cb*: proc(connected: bool, pState: PublishState)
+  SubAckCallback* = object
+    ## Granted QoS is 0..2 on success and -1 on rejection.
+    cb*: proc(topic: string, grantedQos: int)
+  PublishExpiryCallback* = object
+    ## Local expiry only; a previously transmitted message may have arrived.
+    cb*: proc(msgId: uint16)
 
 when defined(broker):
   type
@@ -725,6 +737,7 @@ proc recv(ctx: MqttCtx, transport: AsyncSocket): Future[Pkt] {.async.} =
 
   var len: int
   var mul = 1
+  var lengthComplete = false
   for i in 0 .. 3:
     var b: uint8
     try:
@@ -740,11 +753,15 @@ proc recv(ctx: MqttCtx, transport: AsyncSocket): Future[Pkt] {.async.} =
           ctx.warning(&"! recv: recvInto() 0 byte received (2).")
       return
     len.inc((b and 127).int * mul)
-    mul *= 128
-    if ((b.int) and 0x80) == 0:
+    if (b and 0x80'u8) == 0:
+      lengthComplete = true
       break
+    mul *= 128
+  if not lengthComplete:
+    raise newException(IOError, "invalid MQTT remaining length encoding")
+  if len > ctx.maxPacketSize:
+    raise newException(IOError, &"MQTT packet exceeds size limit: {len} bytes")
   if len > 0:
-    pkt.data.setlen(len)
     r = await ctx.recvExact(transport, pkt, len)
     if r != len:
       return
@@ -950,6 +967,29 @@ proc sendWork(ctx: MqttCtx, work: Work): Future[bool] =
   work.setLastSentAt()
 
 # ------------------------------------------------------------------------------
+# Discard locally expired publishes before sending or retransmitting them.
+# ------------------------------------------------------------------------------
+proc purgeExpiredPublishes*(ctx: MqttCtx): int =
+  ## Discard expired PUBLISH/PUBREL queue entries. A previously sent message may
+  ## have been received by the broker; expiry is not a delivery-failure proof.
+  for msgId in ctx.workQueue.msgIds():
+    let workOpt = ctx.workQueue.get(msgId)
+    if workOpt.isNone:
+      continue
+    let work = workOpt.get()
+    if work.wk != PubWork or not work.isExpired():
+      continue
+    if work.typ notin {Publish, PubRel}:
+      continue
+    if ctx.workQueue.remove(msgId):
+      inc result
+      if ctx.expiryCallback.isSome:
+        let cb = ctx.expiryCallback.get().cb
+        cb(msgId)
+  if result > 0:
+    ctx.updatePublishState()
+
+# ------------------------------------------------------------------------------
 #
 # ------------------------------------------------------------------------------
 proc work(ctx: MqttCtx) {.async.} =
@@ -958,6 +998,7 @@ proc work(ctx: MqttCtx) {.async.} =
     return
   ctx.inWork = true
   try:
+    discard ctx.purgeExpiredPublishes()
     if ctx.state == Connected:
       while ctx.pendingPubAcks.len > 0:
         let msgId = ctx.pendingPubAcks[0]
@@ -1194,6 +1235,15 @@ proc onPublish(ctx: MqttCtx, pkt: Pkt) {.async.} =
                                 # Allow for passing the retained flag, so
                                 # the subscriber can decide, if it wants
                                 # only reteained message with --retained-only flag.
+  # Reject malformed wire payloads before indexed reads (which would
+  # otherwise raise an uncaught IndexDefect and terminate the process).
+  if qos > 2 or pkt.data.len < 2:
+    raise newException(IOError, "invalid MQTT PUBLISH header")
+  let topicLen = pkt.data[0].int * 256 + pkt.data[1].int
+  let msgIdLen = if qos > 0: 2 else: 0
+  if topicLen == 0 or pkt.data.len < 2 + topicLen + msgIdLen:
+    raise newException(IOError, "truncated MQTT PUBLISH payload")
+
   var
     offset: int
     msgid: MsgId
@@ -1230,6 +1280,11 @@ proc onPublish(ctx: MqttCtx, pkt: Pkt) {.async.} =
         verbose("Retained   ", mqttbroker.retained)
 
   when not defined(broker):
+    let metadata = PublishMetadata(
+      qos: Qos(qos),
+      retained: retain,
+      dup: (pkt.flags and 0x08'u8) != 0,
+    )
     var callbacks: seq[PubCallback]
     for top, cb in ctx.pubCallbacks:
       if top == topic or top == "#":
@@ -1241,7 +1296,7 @@ proc onPublish(ctx: MqttCtx, pkt: Pkt) {.async.} =
           continue
         var topicw = top
         topicw.removeSuffix("#")
-        if topic.contains(topicw):
+        if topic.startsWith(topicw):
           callbacks.add(cb)
       if top.contains("+"):
         var topelem = split(top, '/')
@@ -1253,7 +1308,10 @@ proc onPublish(ctx: MqttCtx, pkt: Pkt) {.async.} =
           if i == len(topelem):
             callbacks.add(cb)
     for cb in callbacks:
-      cb.cb(topic, message)
+      if not cb.cbWithMetadata.isNil:
+        cb.cbWithMetadata(topic, message, metadata)
+      elif not cb.cb.isNil:
+        cb.cb(topic, message)
 
   if qos == 1:
     # Packet identifiers received from the broker are in a different namespace
@@ -1272,6 +1330,8 @@ proc onPublish(ctx: MqttCtx, pkt: Pkt) {.async.} =
 #
 # ------------------------------------------------------------------------------
 proc onPubAck(ctx: MqttCtx, pkt: Pkt) {.async.} =
+  if pkt.data.len != 2:
+    raise newException(IOError, "invalid MQTT PUBACK length")
   let (msgId, _) = pkt.getu16(0)
   ctx.info(&"[MQTT] onPubAck: msgId: {msgId}")
   let workOpt = ctx.workQueue.get(msgId)
@@ -1386,6 +1446,9 @@ proc onSubscribe(ctx: MqttCtx, pkt: Pkt) {.async.} =
 #
 # ------------------------------------------------------------------------------
 proc onSubAck(ctx: MqttCtx, pkt: Pkt) {.async.} =
+  # Each SUBSCRIBE generated by this client contains exactly one topic.
+  if pkt.data.len != 3:
+    raise newException(IOError, "invalid MQTT SUBACK length")
   let
     (msgId, offset) = pkt.getu16(0)
     (returnCode, _) = pkt.getu8(offset)
@@ -1409,6 +1472,11 @@ proc onSubAck(ctx: MqttCtx, pkt: Pkt) {.async.} =
     ctx.wrn(&"onSubAck: invalid return code {returnCode} for msgId {msgId}")
   elif expectedSubscription:
     ctx.markSessionOperational()
+
+  if expectedSubscription and ctx.subAckCallback.isSome:
+    let cb = ctx.subAckCallback.get().cb
+    let grantedQos = if returnCode <= 2'u8: returnCode.int else: -1
+    cb(workOpt.get().topic, grantedQos)
 
 # ------------------------------------------------------------------------------
 #
@@ -1627,6 +1695,34 @@ proc runPing(
     ctx.pingOutstanding = true
 
 # ------------------------------------------------------------------------------
+# Maintain QoS retries and publish expiry when no other MQTT activity occurs.
+# ------------------------------------------------------------------------------
+proc runWorkMaintenance(
+    ctx: MqttCtx,
+    workerId: int,
+    generation: int,
+    transport: AsyncSocket,
+) {.async.} =
+  while true:
+    await sleepAsync(WorkMaintenanceIntervalMs)
+    if not ctx.isCurrentLifecycle(generation) or
+        ctx.pingWorkerId != workerId or
+        ctx.s != transport or
+        ctx.state notin {Connecting, Connected}:
+      break
+    if ctx.state != Connected:
+      continue
+
+    try:
+      await ctx.work()
+    except CatchableError:
+      if ctx.isActiveReceiveTransport(transport):
+        ctx.registerReconnectFailure("MQTT work maintenance failed: " &
+            getCurrentExceptionMsg())
+        ctx.cleanupDisconnectedTransport(transport)
+      break
+
+# ------------------------------------------------------------------------------
 #
 # ------------------------------------------------------------------------------
 proc connectBroker(ctx: MqttCtx, generation: int) {.async.} =
@@ -1708,6 +1804,11 @@ proc connectBroker(ctx: MqttCtx, generation: int) {.async.} =
         transport,
       )
       asyncCheck ctx.runPing(
+        ctx.pingWorkerId,
+        generation,
+        transport,
+      )
+      asyncCheck ctx.runWorkMaintenance(
         ctx.pingWorkerId,
         generation,
         transport,
@@ -1834,10 +1935,22 @@ proc newMqttCtx*(clientId: string, logging = false): MqttCtx =
   result.workQueue = newWorkQueue()
   result.reconnectPolicy = newReconnectPolicy()
   result.connAckTimeoutMs = DefaultConnAckTimeoutMs
+  result.maxPacketSize = DefaultMaxPacketSize
   result.logging = logging
   # publish queue
   result.qWatermarks = Watermarks(h: 10, l: 2)
   result.pState = psBlocked
+
+# ------------------------------------------------------------------------------
+#
+# ------------------------------------------------------------------------------
+proc setMaxPacketSize*(ctx: MqttCtx, maxPacketSize: int): bool =
+  ## Maximum permitted MQTT Remaining Length in bytes (not just payload).
+  ## The setting should be applied before connecting to the broker.
+  if maxPacketSize < 2 or maxPacketSize > MqttMaxRemainingLength:
+    return false
+  ctx.maxPacketSize = maxPacketSize
+  result = true
 
 # ------------------------------------------------------------------------------
 #
@@ -1848,6 +1961,29 @@ proc setQueueWatermarks*(ctx: MqttCtx, highWatermark: int, lowWatermark: int): b
   ctx.qWatermarks.h = highWatermark
   ctx.qWatermarks.l = lowWatermark
   return true
+
+# ------------------------------------------------------------------------------
+#
+# ------------------------------------------------------------------------------
+proc registerSubAckCallback*(ctx: MqttCtx,
+    cb: proc(topic: string, grantedQos: int)): bool =
+  ## A callback for each SUBACK (including automatic resubscriptions).
+  ## A rejected subscription reports grantedQos = -1.
+  if ctx.subAckCallback.isSome:
+    return false
+  ctx.subAckCallback = some(SubAckCallback(cb: cb))
+  result = true
+
+# ------------------------------------------------------------------------------
+#
+# ------------------------------------------------------------------------------
+proc registerPublishExpiryCallback*(ctx: MqttCtx,
+    cb: proc(msgId: uint16)): bool =
+  ## Called when a publish is removed from the local queue due to maxAgeMs.
+  if ctx.expiryCallback.isSome:
+    return false
+  ctx.expiryCallback = some(PublishExpiryCallback(cb: cb))
+  result = true
 
 # ------------------------------------------------------------------------------
 #
@@ -1962,11 +2098,29 @@ proc disconnect*(ctx: MqttCtx) {.async.} =
 # ------------------------------------------------------------------------------
 #
 # ------------------------------------------------------------------------------
+proc cancelPublish*(ctx: MqttCtx, msgId: uint16): bool =
+  ## Cancel a locally queued publish. This cannot undo a packet already sent.
+  let workOpt = ctx.workQueue.get(msgId)
+  if workOpt.isNone:
+    return false
+  let work = workOpt.get()
+  if work.wk != PubWork or work.typ notin {Publish, PubRel}:
+    return false
+  result = ctx.workQueue.remove(msgId)
+  if result:
+    ctx.updatePublishState()
+
+# ------------------------------------------------------------------------------
+#
+# ------------------------------------------------------------------------------
 proc publishId*(ctx: MqttCtx, topic: string, message: string, qos = 0,
-    retain = false): Future[Option[MsgId]] {.async.} =
+    retain = false, maxAgeMs = 0): Future[Option[MsgId]] {.async.} =
+  ## maxAgeMs is an optional monotonic lifetime; zero means no expiry.
+  if maxAgeMs < 0:
+    raise newException(ValueError, "maxAgeMs cannot be negative")
   let msgId = ctx.nextMsgId()
   let work = newWork(wk = PubWork, msgId = msgId, topic = topic, qos = qos,
-      message = message, retain = retain, typ = Publish)
+      message = message, retain = retain, typ = Publish, maxAgeMs = maxAgeMs)
   let res = ctx.workQueue.enqueue(work)
   if res:
     ctx.updatePublishState()
@@ -1977,7 +2131,7 @@ proc publishId*(ctx: MqttCtx, topic: string, message: string, qos = 0,
 #
 # ------------------------------------------------------------------------------
 proc publish*(ctx: MqttCtx, topic: string, message: string, qos = 0,
-    retain = false) {.async.} =
+    retain = false, maxAgeMs = 0) {.async.} =
   ## Publish a message.
   ##
   ## **Required:**
@@ -2000,7 +2154,22 @@ proc publish*(ctx: MqttCtx, topic: string, message: string, qos = 0,
   ## .. code-block::nim
   ##    ctx.publish(topic = "nmqtt", message = "", qos = 0, retain = true)
   ##
-  discard await ctx.publishId(topic, message, qos, retain)
+  discard await ctx.publishId(topic, message, qos, retain, maxAgeMs)
+
+# ------------------------------------------------------------------------------
+#
+# ------------------------------------------------------------------------------
+proc subscribeWithMetadata*(ctx: MqttCtx, topic: string, qos: int,
+    callback: proc(topic: string, message: string,
+        metadata: PublishMetadata)): Future[void] =
+  ## Subscribe with MQTT QoS, RETAIN, and DUP metadata exposed to the caller.
+  let msgId = ctx.nextMsgId()
+  let work = newWork(wk = SubWork, msgId = msgId, topic = topic, qos = qos,
+      typ = Subscribe)
+  discard ctx.workQueue.enqueue(work)
+  ctx.pubCallbacks[topic] = PubCallback(cbWithMetadata: callback, qos: qos)
+  ctx.updatePublishState()
+  result = ctx.work()
 
 # ------------------------------------------------------------------------------
 #

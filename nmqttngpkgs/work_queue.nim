@@ -31,8 +31,15 @@ type
     WorkNew
     WorkSent
     WorkAcked
+  PublishMetadata* = object
+    ## MQTT fixed-header metadata of an incoming PUBLISH packet.
+    qos*: Qos
+    retained*: bool
+    dup*: bool
   PubCallback* = object
     cb*: proc(topic: string, message: string)
+    cbWithMetadata*: proc(topic: string, message: string,
+        metadata: PublishMetadata)
     qos*: Qos
   WorkCallback* = object
     cb*: proc(msgId: uint16, pktType: PktType)
@@ -40,6 +47,7 @@ type
     createdAt: MonoTime
     lastSentAt: MonoTime
     retryCount: uint16
+    maxAgeMs: int
   WorkObj = object
     state*: WorkState
     msgId*: MsgId
@@ -66,7 +74,7 @@ type
 # ------------------------------------------------------------------------------
 proc newWork*(wk: WorkKind, typ: PktType, msgId = MsgId(0), topic = "",
     qos = Qos(0), retain = false, message = "", flags: uint16 = 0,
-    state = WorkNew): Work {.inline.} =
+    state = WorkNew, maxAgeMs = 0): Work {.inline.} =
   result = Work(wk: wk, msgId: msgId, topic: topic, qos: qos, typ: typ,
       flags: flags, state: state)
   case wk
@@ -76,6 +84,16 @@ proc newWork*(wk: WorkKind, typ: PktType, msgId = MsgId(0), topic = "",
   else:
     discard
   result.meta.createdAt = getMonoTime()
+  result.meta.maxAgeMs = maxAgeMs
+
+# ------------------------------------------------------------------------------
+# Expiration: an explicit deadline limits queued/retried publishes.
+# ------------------------------------------------------------------------------
+proc isExpired*(self: Work): bool =
+  if self.wk != PubWork or self.meta.maxAgeMs <= 0:
+    return false
+  result = (getMonoTime() - self.meta.createdAt).inMilliseconds >=
+      self.meta.maxAgeMs.int64
 
 # ------------------------------------------------------------------------------
 # API:

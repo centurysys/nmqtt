@@ -139,6 +139,12 @@ suite "SUBACK handling regression":
       var
         connected = false
         publishState = psBlocked
+        subAckEvents: seq[tuple[topic: string, grantedQos: int]]
+
+      proc onSubAck(topic: string, grantedQos: int) =
+        subAckEvents.add((topic: topic, grantedQos: grantedQos))
+
+      check ctx.registerSubAckCallback(onSubAck)
 
       proc onState(isConnected: bool, state: PublishState) =
         connected = isConnected
@@ -157,6 +163,10 @@ suite "SUBACK handling regression":
       check await waitUntil(proc(): bool = publishState == psBlocked)
       check await waitUntil(proc(): bool = ctx.msgQueue() == 0)
       check await waitUntil(proc(): bool = publishState == psReady)
+      check subAckEvents == @[
+        (topic: "sub/ok", grantedQos: 1),
+        (topic: "sub/rejected", grantedQos: -1),
+      ]
 
       await ctx.disconnect()
 

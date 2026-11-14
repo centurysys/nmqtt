@@ -18,6 +18,8 @@ type
     running: bool
     incomingPubAckOk: bool
     incomingPubAckMsgId: uint16
+    incomingRetained: bool
+    incomingDup: bool
 
 proc recvExact(socket: AsyncSocket, length: int): Future[string] {.async.} =
   result = newStringOfCap(length)
@@ -84,7 +86,8 @@ proc sendPubAck(socket: AsyncSocket, msgId: uint16) {.async.} =
   packet[3] = (msgId and 0xff).uint8.char
   await socket.send(packet)
 
-proc sendIncomingPublish(socket: AsyncSocket, msgId: uint16) {.async.} =
+proc sendIncomingPublish(socket: AsyncSocket, msgId: uint16,
+    retained = false, dup = false) {.async.} =
   const
     Topic = "server/in"
     Payload = "ack"
@@ -101,7 +104,9 @@ proc sendIncomingPublish(socket: AsyncSocket, msgId: uint16) {.async.} =
     raise newException(ValueError, "test PUBLISH packet unexpectedly too large")
 
   var packet = newStringOfCap(2 + body.len)
-  packet.add(0x32.char) # PUBLISH, QoS 1, DUP=0, RETAIN=0
+  let flags = 0x32'u8 or (if retained: 0x01'u8 else: 0'u8) or
+      (if dup: 0x08'u8 else: 0'u8)
+  packet.add(flags.char) # PUBLISH, QoS 1, optional DUP/RETAIN
   packet.add(body.len.uint8.char)
   packet.add(body)
   await socket.send(packet)
@@ -127,7 +132,8 @@ proc handleClient(broker: TestBroker, client: AsyncSocket) {.async.} =
     # MQTT defines client-to-server and server-to-client packet identifiers as
     # independent namespaces. Exercise the legal case where both directions use
     # the same value while the client's outgoing PUBLISH is still unacknowledged.
-    await client.sendIncomingPublish(outgoingMsgId)
+    await client.sendIncomingPublish(outgoingMsgId, broker.incomingRetained,
+        broker.incomingDup)
 
     let (pubAckHeader, pubAckBody) = await client.recvPacket()
     broker.incomingPubAckMsgId = packetMsgId(pubAckBody)
@@ -220,6 +226,39 @@ suite "Client incoming QoS 1 regression":
       if published.isSome:
         check broker.incomingPubAckMsgId == published.get()
 
+      await ctx.disconnect()
+
+    waitFor run()
+
+  test "metadata callback receives QoS, retained and DUP flags":
+    proc run() {.async.} =
+      let broker = newTestBroker()
+      broker.incomingRetained = true
+      broker.incomingDup = true
+      defer:
+        broker.stop()
+
+      let ctx = newMqttCtx("nmqttMetadataRegression")
+      ctx.setHost("127.0.0.1", broker.port.int)
+      var received = false
+      var receivedMeta: PublishMetadata
+
+      proc onMessage(topic: string, message: string, metadata: PublishMetadata) =
+        if topic == "server/in" and message == "ack":
+          received = true
+          receivedMeta = metadata
+
+      await ctx.connect()
+      check await waitUntil(proc(): bool = ctx.isConnected())
+      await ctx.subscribeWithMetadata("server/in", 1, onMessage)
+      discard await ctx.publishId("client/out", "payload", qos = 1)
+
+      check await waitUntil(proc(): bool = received)
+      if received:
+        check receivedMeta.qos == 1
+        check receivedMeta.retained
+        check receivedMeta.dup
+      check await waitUntil(proc(): bool = broker.incomingPubAckOk)
       await ctx.disconnect()
 
     waitFor run()

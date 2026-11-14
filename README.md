@@ -604,3 +604,41 @@ exiting your program.
 
 
 ____
+
+
+## Additional client APIs
+
+The library retains its existing `subscribe` and `registerCallback` PUBACK APIs.
+These opt-in APIs provide additional safety and observability:
+
+- `setMaxPacketSize(bytes)`: sets the maximum MQTT **Remaining Length** accepted
+  from a broker. Default: 1 MiB. The limit covers the entire variable header
+  and payload, not just the application JSON. Set before connecting; for small
+  JSON messages, a limit such as 2048 bytes may be appropriate.
+- `registerSubAckCallback(proc(topic: string, grantedQos: int))`: reports each
+  broker SUBACK, including those after reconnection. `grantedQos` is 0..2 on
+  success and -1 on failure. A successful `connect` alone does **not** prove a
+  subscription succeeded.
+- `subscribeWithMetadata(topic, qos, callback)`: receives incoming PUBLISH
+  `PublishMetadata` (`qos`, `retained`, `dup`) alongside topic and payload.
+  The older two-argument `subscribe` callback remains supported.
+- `publishId(..., maxAgeMs = 0)` and `publish(..., maxAgeMs = 0)`: optionally
+  set a monotonic lifetime in milliseconds; 0 means no local expiry.
+  Locally expired publishes are discarded before initial transmission or
+  retransmission by the queue worker. The lifetime applies to the complete
+  QoS1/QoS2 transaction, so late PUBACKs may arrive after local expiry.
+- `purgeExpiredPublishes()`: explicitly remove expired queued publishes and
+  return the number removed. `registerPublishExpiryCallback(proc(msgId))`
+  reports these removals; it does **not** establish whether a previously sent
+  packet reached the broker.
+- `cancelPublish(msgId)`: remove an outbound PUBLISH/PUBREL from the queue.
+  Cancellation cannot undo a packet already sent to the broker.
+
+`maxAgeMs` is a local send/retry safeguard. MQTT 3.1.1 does not provide
+end-to-end message expiry; receivers should also check application timestamps
+and enforce their own processing rules. PUBACK confirms acceptance by the MQTT
+broker, **not** execution by the subscriber.
+
+The connection lifecycle also runs a one-second maintenance task to process
+queued expiry and retry checks while MQTT traffic is otherwise idle. It stops
+when that connection is disconnected or superseded.
